@@ -3,15 +3,27 @@ const app = express();
 const cors = require('cors');
 const compression = require('compression');
 const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
 
 const NodeCache = require('node-cache');
 const myCache = new NodeCache({ stdTTL: 0 });
 
 const fetchStations = require('./stations');
 
+/* Heroku sits behind a reverse proxy. without this, express-rate-limit sees the proxy's IP for every request and lumps all users into one shared bucket. */
+app.set('trust proxy', 1);
+
 app.use(helmet());
 app.use(compression());
 app.use(cors({ origin: process.env.FRONTEND_URL }));
+
+const stationsLimiter = rateLimit({
+    windowMs: 60 * 1000, // 1 minute
+    limit: 30,           // 30 requests per IP per minute
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many requests, please try again shortly.' }
+});
 
 process.on('unhandledRejection', (err) => {
   console.error('Unhandled Rejection:', err);
@@ -23,7 +35,7 @@ let lastRefresh = 0;
 let refreshing = false;
 let stationFetchPromise = null;
 
-app.get('/getStations', async (req, res) => {
+app.get('/getStations', stationsLimiter, async (req, res) => {
     try {
         const cachedData = myCache.get(CACHE_KEY);
         if (cachedData) {
