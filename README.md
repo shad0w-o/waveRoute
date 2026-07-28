@@ -50,9 +50,9 @@ npm install
 npm run dev
 ```
 
-Make sure the frontend is pointed at the correct backend URL (e.g. `http://localhost:3000`) wherever it makes its `fetch` calls to `/getStations`.
+Make sure the frontend is pointed at the correct backend URL. By default in dev it uses `http://localhost:3000`; set the `VITE_API_URL` environment variable to point it elsewhere.
 
 ## Credits
 
-- [MapLibre](https://maplibre.org/) — map rendering engine
-- [OpenStreetMap](https://www.openstreetmap.org/about/) — map data
+- [MapLibre](https://maplibre.org/) — free map rendering engine
+- [Radio Browser](https://www.radio-browser.info/) — radio station database and streaming URLs

@@ -10,12 +10,10 @@ const fetchStations = async () => {
     };
 
     try {
-        const stationsData = await axios.get(`${server_url}/json/stations/search?limit=6000&hidebroken=true&has_geo_info=true&order=clickcount&reverse=true` , { headers , timeout: 20000 });
-        // console.log(stationsData.data.length);
-        // console.log("DATA FETCHED");
+        const stationsData = await axios.get(`${server_url}/json/stations/search?limit=6000&hidebroken=true&has_geo_info=true&order=clickcount&reverse=true`, { headers, timeout: 20000 });
         const GeoJSON = convertGeoJSON(stationsData.data);
         return GeoJSON;
-    } catch(error) {
+    } catch (error) {
         console.error("Fetch error:", error.message);
         return null;
     }
@@ -24,8 +22,8 @@ const fetchStations = async () => {
 const convertGeoJSON = (allStations) => {
     const features = [];
 
-    for(const station of allStations){
-        if(validateStation(station)){
+    for (const station of allStations) {
+        if (validateStation(station)) {
             features.push({
                 type: 'Feature',
                 geometry: {
@@ -36,17 +34,11 @@ const convertGeoJSON = (allStations) => {
                     id: station.stationuuid,
                     name: station.name.split('-').slice(0, 2).join(' - '),
                     country: station.country,
-                    countryCode: station.countrycode,
                     state: station.state,
                     streamUrl: station.url_resolved || station.url,
-                    tags: station.tags && typeof station.tags === 'string'  // Fix null tags
+                    tags: station.tags && typeof station.tags === 'string'
                         ? station.tags.split(',').map(t => t.trim().toLowerCase())
-                        : [],
-                    language: station.language,
-                    codec: station.codec,
-                    bitrate: station.bitrate,
-                    votes: station.votes,
-                    favicon: station.favicon 
+                        : []
                 }
             })
         }
@@ -57,7 +49,7 @@ const convertGeoJSON = (allStations) => {
         data: {
             type: 'FeatureCollection',
             features: features
-        }        
+        }
     }
 
     return GeoJSON;
@@ -67,15 +59,14 @@ const validateStation = (station) => {
     let longitude = parseFloat(station.geo_long);
     let latitude = parseFloat(station.geo_lat);
 
-    if(isNaN(longitude) || isNaN(latitude)) return false;
-    if(longitude === 0 && latitude === 0) return false;
+    if (isNaN(longitude) || isNaN(latitude)) return false;
+    if (longitude === 0 && latitude === 0) return false;
 
     try {
         let detectedCountry = iso1A2Code([longitude, latitude]);
-        if(!detectedCountry) return false;
-        if(detectedCountry !== station.countrycode && station.countrycode) return false;
+        if (!detectedCountry) return false;
+        if (detectedCountry !== station.countrycode && station.countrycode) return false;
     } catch (error) {
-        // console.log(`Error detecting country for ${station.name}:`, error.message);
         return false;
     }
 
