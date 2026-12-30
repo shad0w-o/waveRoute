@@ -1,352 +1,599 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
-import { CustomAudioPlayer } from './audioPlayer.jsx';
 
-const API_BASE = import.meta.env.VITE_API_URL || (import.meta.env.DEV ? "http://localhost:3000" : "");
+import {
+  GENRES,
+  getGenreCounts,
+  normalizeFeature,
+  stationMatchesGenre
+} from './lib/genres.js';
+import { buildGreatCircleArc, findNearestStation } from './lib/geo.js';
+import {
+  MAP_STYLES,
+  applyGenreVisibility,
+  applyStationLayers,
+  setRouteArc
+} from './lib/mapLayers.js';
+import { useAudioPlayer } from './hooks/useAudioPlayer.js';
+import { useKeyboardNav } from './hooks/useKeyboardNav.js';
 
-function getGenreFilter(genre) {
-    return genre === 'All' ? null : ['in', genre.toLowerCase(), ['get', 'tags']];
-}
+import { TopBar } from './components/TopBar.jsx';
+import { GenreRibbon } from './components/GenreRibbon.jsx';
+import { TunerDock } from './components/TunerDock.jsx';
+import { SearchPalette } from './components/SearchPalette.jsx';
+import { AboutPopover } from './components/AboutPopover.jsx';
+import { StationTooltip } from './components/StationTooltip.jsx';
+import { MobileStationSheet } from './components/MobileStationSheet.jsx';
 
-function applyGenreFilter(map, genre) {
-    if (!map.getLayer('station-points') || !map.getLayer('station-aura')) return;
+const API_BASE = import.meta.env.VITE_API_URL || (import.meta.env.DEV ? 'http://localhost:3000' : '');
 
-    const filter = getGenreFilter(genre);
-    map.setFilter('station-points', filter);
-    map.setFilter('station-aura', filter);
-}
+export default function App() {
+  const containerRef = useRef(null);
+  const mapRef = useRef(null);
+  const pulseMarkerRef = useRef(null);
+  const pulseElRef = useRef(null);
+  const selectedFeatureIdRef = useRef(null);
+  const hoveredFeatureIdRef = useRef(null);
+  const arcTimerRef = useRef(null);
+  const failedIdsRef = useRef(new Set());
+  const isFirstThemeRun = useRef(true);
 
-export default function Map() {
-    const [darkMode, setDarkMode] = useState(true);
-    const containerRef = useRef(null);
-    const mapRef = useRef(null);
-    const [mapInstance, setMapInstance] = useState(null);
-    const [stationsData, setStationsData] = useState(null);
-    const [isLoadingStations, setIsLoadingStations] = useState(true);
-    const [stationsError, setStationsError] = useState('');
-    const selectedRef = useRef(null);
-    const selectedGenreRef = useRef('All');
-    const [selectedGenre, setSelectedGenre] = useState('All');
+  const [darkMode, setDarkMode] = useState(true);
+  const [isThemeSwitching, setIsThemeSwitching] = useState(false);
+  const [selectedGenre, setSelectedGenre] = useState('All');
 
-    // Always holds the latest addStations closure (current stationsData + darkMode),
-    // so other effects can trigger a rebuild without needing addStations in their own deps.
-    const addStationsRef = useRef(() => {});
-    const isFirstThemeEffect = useRef(true);
+  const [rawFeatures, setRawFeatures] = useState([]);
+  const [isLoadingStations, setIsLoadingStations] = useState(true);
+  const [stationsError, setStationsError] = useState('');
 
-    function toggleTheme() {
-        const html = document.documentElement;
-        html.classList.toggle("dark");
-        setDarkMode(!darkMode);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [activeDrawer, setActiveDrawer] = useState(null); // null | 'about'
+  const [hoverInfo, setHoverInfo] = useState(null);
+  const [mobilePreview, setMobilePreview] = useState(null);
+
+  const {
+    status,
+    errorReason,
+    volume,
+    isMuted,
+    currentStation,
+    startStream,
+    togglePlayPause,
+    setAudioVolume,
+    toggleMute
+  } = useAudioPlayer();
+
+  // Enrich GeoJSON features once with precomputed `_g` genre buckets for instant GPU filtering
+  const { enrichedFeatures, stations, stationsById, genreCounts } = useMemo(() => {
+    const featList = [];
+    const normList = [];
+    const byId = new Map();
+
+    for (let i = 0; i < rawFeatures.length; i++) {
+      const f = rawFeatures[i];
+      const matchingGenres = [];
+      for (let g = 1; g < GENRES.length; g++) {
+        if (stationMatchesGenre(f, GENRES[g].id)) {
+          matchingGenres.push(GENRES[g].id);
+        }
+      }
+
+      featList.push({
+        ...f,
+        properties: {
+          ...f.properties,
+          _g: matchingGenres
+        }
+      });
+
+      const norm = normalizeFeature(f);
+      normList.push(norm);
+      if (norm.id) byId.set(norm.id, norm);
     }
 
-    const getStationsData = useCallback(async () => {
-        setIsLoadingStations(true);
-        setStationsError('');
+    return {
+      enrichedFeatures: featList,
+      stations: normList,
+      stationsById: byId,
+      genreCounts: getGenreCounts(rawFeatures)
+    };
+  }, [rawFeatures]);
 
+  const filteredStations = useMemo(() => {
+    if (selectedGenre === 'All') return stations;
+    const matchIds = new Set();
+    for (let i = 0; i < enrichedFeatures.length; i++) {
+      const f = enrichedFeatures[i];
+      if (f.properties._g.includes(selectedGenre)) matchIds.add(f.properties.id);
+    }
+    return stations.filter((s) => matchIds.has(s.id));
+  }, [enrichedFeatures, selectedGenre, stations]);
+
+  // Refs for stable MapLibre event listeners
+  const latestRef = useRef({});
+  useEffect(() => {
+    latestRef.current = {
+      enrichedFeatures,
+      stationsById,
+      darkMode,
+      selectedGenre,
+      currentStation,
+      startStream
+    };
+  });
+
+  // Track failed stations so "Try nearby" avoids dead loops
+  useEffect(() => {
+    if (status === 'error' && currentStation?.id) {
+      failedIdsRef.current.add(currentStation.id);
+    }
+  }, [currentStation, status]);
+
+  const fetchStations = useCallback(async () => {
+    setIsLoadingStations(true);
+    setStationsError('');
+    try {
+      const response = await fetch(`${API_BASE}/getStations`);
+      if (!response.ok) {
+        throw new Error(`Stations request failed (${response.status})`);
+      }
+      const payload = await response.json();
+      setRawFeatures(payload?.data?.features || []);
+    } catch (err) {
+      console.error(err);
+      const isNetworkErr = err instanceof TypeError;
+      setStationsError(
+        isNetworkErr
+          ? `Cannot reach API (${API_BASE || window.location.origin}) — is api/app.js running?`
+          : 'Could not load stations'
+      );
+    } finally {
+      setIsLoadingStations(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchStations();
+  }, [fetchStations]);
+
+  const highlightStationOnMap = useCallback((stationId) => {
+    const map = mapRef.current;
+    if (!map || !map.getSource('stations')) return;
+
+    if (selectedFeatureIdRef.current && selectedFeatureIdRef.current !== stationId) {
+      try {
+        map.setFeatureState({ source: 'stations', id: selectedFeatureIdRef.current }, { selected: false });
+      } catch {
+        // Ignore stale feature id after source rebuild
+      }
+    }
+
+    if (stationId) {
+      try {
+        map.setFeatureState({ source: 'stations', id: stationId }, { selected: true });
+      } catch {
+        // Ignore if id not in source yet
+      }
+    }
+    selectedFeatureIdRef.current = stationId || null;
+  }, []);
+
+  const tuneToStation = useCallback(
+    (station, { fly = false, showArc = false } = {}) => {
+      if (!station) return;
+      const map = mapRef.current;
+      const previous = latestRef.current.currentStation;
+
+      setMobilePreview(null);
+      highlightStationOnMap(station.id);
+      startStream(station);
+
+      if (map) {
+        if (showArc && previous && previous.id !== station.id) {
+          const arc = buildGreatCircleArc(previous.coordinates, station.coordinates);
+          setRouteArc(map, arc);
+          if (arcTimerRef.current) clearTimeout(arcTimerRef.current);
+          arcTimerRef.current = setTimeout(() => {
+            setRouteArc(mapRef.current, null);
+          }, 3200);
+        }
+
+        if (fly) {
+          map.flyTo({
+            center: station.coordinates,
+            zoom: Math.max(map.getZoom(), window.innerWidth < 768 ? 3.2 : 3.8),
+            speed: 1.05,
+            curve: 1.35,
+            essential: true
+          });
+        }
+      }
+    },
+    [highlightStationOnMap, startStream]
+  );
+
+  // Store latest tuneToStation in ref so MapLibre click handler never needs rebinding
+  const tuneRef = useRef(tuneToStation);
+  useEffect(() => {
+    tuneRef.current = tuneToStation;
+  }, [tuneToStation]);
+
+  // Create MapLibre map once
+  useEffect(() => {
+    const isMobile = window.innerWidth < 768;
+    const map = new maplibregl.Map({
+      container: containerRef.current,
+      style: MAP_STYLES.dark,
+      center: [12, 22],
+      zoom: isMobile ? 1.15 : 1.55,
+      minZoom: 0.7,
+      maxZoom: 12,
+      renderWorldCopies: false,
+      attributionControl: false,
+      pitchWithRotate: false,
+      dragRotate: false
+    });
+
+    map.touchZoomRotate.disableRotation();
+    map.dragRotate.disable();
+    map.keyboard.disableRotation();
+
+    const clearHover = () => {
+      if (hoveredFeatureIdRef.current && map.getSource('stations')) {
         try {
-            const response = await fetch(`${API_BASE}/getStations`);
-            if (!response.ok) {
-                throw new Error(`Stations request failed with ${response.status}`);
-            }
-
-            const data = await response.json();
-            setStationsData(data);
-        } catch (error) {
-            console.error(error);
-            setStationsError('Stations unavailable');
-        } finally {
-            setIsLoadingStations(false);
+          map.setFeatureState({ source: 'stations', id: hoveredFeatureIdRef.current }, { hovered: false });
+        } catch {
+          // Ignore stale id
         }
-    }, []);
+      }
+      hoveredFeatureIdRef.current = null;
+      map.getCanvas().style.cursor = '';
+      setHoverInfo(null);
+    };
 
-    useEffect(() => {
-        getStationsData();
-    }, [getStationsData]);
+    const handleMouseMove = (e) => {
+      const feature = e.features?.[0];
+      if (!feature) {
+        clearHover();
+        return;
+      }
+      const id = feature.properties?.id;
+      const station = latestRef.current.stationsById.get(id);
+      if (!station) return;
 
-    useEffect(() => {
-        selectedGenreRef.current = selectedGenre;
-    }, [selectedGenre]);
+      map.getCanvas().style.cursor = 'pointer';
 
-    // Effect 1 — create the map once. Also owns the popup + hover/click handlers,
-    // since none of that depends on stations data or theme — it only needs `map`,
-    // `selectedRef`, and the layer ids, all of which are stable.
-    useEffect(() => {
-        const isMobile = window.innerWidth < 768;
-
-        const map = new maplibregl.Map({
-            container: containerRef.current,
-            // Hardcoded (not read from darkMode) — this effect runs once on mount,
-            // and must match the initial darkMode state above (true / dark-matter).
-            style: 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json',
-            zoom: isMobile ? 1.5 : 0,
-            renderWorldCopies: false,
-            attributionControl: false,
-            pitchWithRotate: false,
-            dragRotate: false
-        });
-
-        map.touchZoomRotate.disableRotation();
-        map.dragRotate.disable();
-        map.keyboard.disableRotation();
-
-        const popup = new maplibregl.Popup({
-            closeButton: false,
-            closeOnClick: false
-        }).setMaxWidth("300px");
-
-        let currentFeatureCoordinates = undefined;
-
-        const handleMouseMove = (e) => { // thanks to mapLibre docs for this hover popup
-            const featureCoordinates = e.features[0].geometry.coordinates.toString();
-            if (currentFeatureCoordinates !== featureCoordinates) {
-                currentFeatureCoordinates = featureCoordinates;
-                map.getCanvas().style.cursor = 'pointer';
-
-                const coordinates = e.features[0].geometry.coordinates.slice();
-                const { name, country } = e.features[0].properties;
-
-                // Ensure that if the map is zoomed out such that multiple copies of the feature are visible, the popup appears over the copy being pointed
-                while (Math.abs(e.lngLat.lng - coordinates[0]) > 180) {
-                    coordinates[0] += e.lngLat.lng > coordinates[0] ? 360 : -360;
-                }
-
-                popup.setLngLat(coordinates).setHTML(`${name}
-                    <div class="cName">${country || ''}</div>`).addTo(map);
-            }
-        };
-
-        const handleMouseLeave = () => {
-            currentFeatureCoordinates = undefined;
-            map.getCanvas().style.cursor = '';
-            popup.remove();
-        };
-
-        const handleStationClick = (e) => {
-            const id = e.features[0].properties.id;
-
-            if (selectedRef.current !== null) {
-                map.setFeatureState(
-                    { source: 'stations', id: selectedRef.current },
-                    { selected: false }
-                );
-            }
-
-            map.setFeatureState(
-                { source: 'stations', id },
-                { selected: true }
-            );
-
-            selectedRef.current = id;
-        };
-
-        const isCoarsePointer = window.matchMedia("(pointer: coarse)").matches;
-        if (!isCoarsePointer) {
-            map.on('mousemove', 'station-points', handleMouseMove);
-            map.on('mouseleave', 'station-points', handleMouseLeave);
+      if (hoveredFeatureIdRef.current !== id) {
+        if (hoveredFeatureIdRef.current && map.getSource('stations')) {
+          try {
+            map.setFeatureState({ source: 'stations', id: hoveredFeatureIdRef.current }, { hovered: false });
+          } catch {
+            // Ignore stale id
+          }
         }
-        map.on('click', 'station-points', handleStationClick);
-
-        mapRef.current = map;
-        setMapInstance(map);
-
-        return () => {
-            map.off('mousemove', 'station-points', handleMouseMove);
-            map.off('mouseleave', 'station-points', handleMouseLeave);
-            map.off('click', 'station-points', handleStationClick);
-            map.remove();
-            mapRef.current = null;
-        };
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, []);
-
-    // The function that actually (re)builds the stations source + layers.
-    // Kept in a ref (below) so effects can call the *latest* version without
-    // needing to re-run themselves whenever stationsData/darkMode changes.
-    const addStations = useCallback(() => {
-        const map = mapRef.current;
-        if (!map || !stationsData?.data?.features?.length) return;
-
-        if (map.getSource('stations')) {
-            if (map.getLayer('station-aura')) map.removeLayer('station-aura');
-            if (map.getLayer('station-points')) map.removeLayer('station-points');
-            map.removeSource('stations');
+        hoveredFeatureIdRef.current = id;
+        try {
+          map.setFeatureState({ source: 'stations', id }, { hovered: true });
+        } catch {
+          // Ignore stale id
         }
+      }
 
-        map.addSource('stations', {
-            type: 'geojson',
-            data: stationsData.data,
-            promoteId: 'id'
-        });
+      setHoverInfo({
+        station,
+        x: e.point.x,
+        y: e.point.y
+      });
+    };
 
-        map.addLayer({
-            id: 'station-aura',
-            type: 'circle',
-            source: 'stations',
-            paint: {
-                'circle-radius': [
-                    'case',
-                    ['boolean', ['feature-state', 'selected'], false],
-                    14,
-                    0
-                ],
-                'circle-color': '#db3c3c',
-                'circle-opacity': [
-                    'case',
-                    ['boolean', ['feature-state', 'selected'], false],
-                    0.25,
-                    0
-                ]
+    const handleClick = (e) => {
+      const feature = e.features?.[0];
+      if (!feature) return;
+      const id = feature.properties?.id;
+      const station = latestRef.current.stationsById.get(id);
+      if (!station) return;
+
+      const isTouchPhone =
+        window.matchMedia('(pointer: coarse)').matches && window.innerWidth < 768;
+
+      if (isTouchPhone) {
+        setActiveDrawer(null);
+        setMobilePreview(station);
+        return;
+      }
+
+      tuneRef.current(station, { fly: false, showArc: true });
+    };
+
+    const isCoarsePointer = window.matchMedia('(pointer: coarse)').matches;
+    if (!isCoarsePointer) {
+      map.on('mousemove', 'station-points', handleMouseMove);
+      map.on('mouseleave', 'station-points', clearHover);
+      map.on('movestart', clearHover);
+    }
+    map.on('click', 'station-points', handleClick);
+
+    // Build reusable pulse ring marker DOM element
+    const pulseEl = document.createElement('div');
+    pulseEl.className = 'wr-pulse-marker';
+    const r1 = document.createElement('span');
+    r1.className = 'wr-pulse-ring';
+    const r2 = document.createElement('span');
+    r2.className = 'wr-pulse-ring delay';
+    pulseEl.appendChild(r1);
+    pulseEl.appendChild(r2);
+    pulseElRef.current = pulseEl;
+
+    mapRef.current = map;
+
+    return () => {
+      if (arcTimerRef.current) clearTimeout(arcTimerRef.current);
+      if (pulseMarkerRef.current) {
+        pulseMarkerRef.current.remove();
+        pulseMarkerRef.current = null;
+      }
+      map.off('mousemove', 'station-points', handleMouseMove);
+      map.off('mouseleave', 'station-points', clearHover);
+      map.off('movestart', clearHover);
+      map.off('click', 'station-points', handleClick);
+      map.remove();
+      mapRef.current = null;
+    };
+  }, []);
+
+  // Helper to sync layers onto current map style
+  const syncLayers = useCallback(() => {
+    const map = mapRef.current;
+    const {
+      enrichedFeatures: feat,
+      darkMode: dm,
+      selectedGenre: genre,
+      currentStation: cur
+    } = latestRef.current;
+
+    if (!map || !feat?.length) return;
+
+    applyStationLayers(map, {
+      features: feat,
+      darkMode: dm,
+      activeId: cur?.id || selectedFeatureIdRef.current
+    });
+    applyGenreVisibility(map, genre);
+  }, []);
+
+  // Add stations once fetched and initial style is ready
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !enrichedFeatures.length) return;
+
+    if (map.isStyleLoaded()) {
+      syncLayers();
+      return;
+    }
+
+    const onLoad = () => syncLayers();
+    map.once('load', onLoad);
+    return () => map.off('load', onLoad);
+  }, [enrichedFeatures, syncLayers]);
+
+  // Smooth theme switching with crossfade
+  useEffect(() => {
+    const html = document.documentElement;
+    html.classList.toggle('dark', darkMode);
+
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) metaTheme.setAttribute('content', darkMode ? '#0B0D10' : '#EDE9E0');
+
+    if (isFirstThemeRun.current) {
+      isFirstThemeRun.current = false;
+      return;
+    }
+
+    const map = mapRef.current;
+    if (!map) return;
+
+    setIsThemeSwitching(true);
+    setHoverInfo(null);
+
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      syncLayers();
+      setIsThemeSwitching(false);
+    };
+
+    map.once('style.load', finish);
+    const safetyTimer = setTimeout(finish, 4000);
+    map.setStyle(darkMode ? MAP_STYLES.dark : MAP_STYLES.light, { diff: false });
+
+    return () => {
+      clearTimeout(safetyTimer);
+      map.off('style.load', finish);
+    };
+  }, [darkMode, syncLayers]);
+
+  // Apply genre filter instantly on GPU
+  useEffect(() => {
+    if (!mapRef.current) return;
+    applyGenreVisibility(mapRef.current, selectedGenre);
+  }, [selectedGenre]);
+
+  // Sync active station radar pulse marker position & playback status
+  useEffect(() => {
+    const map = mapRef.current;
+    const el = pulseElRef.current;
+    if (!map || !el) return;
+
+    const shouldShow =
+      Boolean(currentStation) &&
+      (status === 'live' || status === 'tuning' || status === 'error');
+
+    if (!shouldShow) {
+      if (pulseMarkerRef.current) {
+        pulseMarkerRef.current.remove();
+        pulseMarkerRef.current = null;
+      }
+      return;
+    }
+
+    el.classList.toggle('is-tuning', status === 'tuning');
+    el.classList.toggle('is-error', status === 'error');
+
+    if (!pulseMarkerRef.current) {
+      pulseMarkerRef.current = new maplibregl.Marker({ element: el, anchor: 'center' })
+        .setLngLat(currentStation.coordinates)
+        .addTo(map);
+    } else {
+      pulseMarkerRef.current.setLngLat(currentStation.coordinates);
+    }
+  }, [currentStation, status]);
+
+  // Discovery controls
+  const handleRandom = useCallback(() => {
+    const pool = filteredStations.length > 0 ? filteredStations : stations;
+    if (!pool.length) return;
+    const candidates = pool.filter((s) => s.id !== currentStation?.id);
+    const list = candidates.length > 0 ? candidates : pool;
+    const pick = list[Math.floor(Math.random() * list.length)];
+    tuneToStation(pick, { fly: true, showArc: true });
+  }, [currentStation, filteredStations, stations, tuneToStation]);
+
+  const handleStep = useCallback(
+    (dir) => {
+      const pool = filteredStations.length > 0 ? filteredStations : stations;
+      if (!pool.length) return;
+      const idx = pool.findIndex((s) => s.id === currentStation?.id);
+      const nextIdx = idx === -1 ? 0 : (idx + dir + pool.length) % pool.length;
+      tuneToStation(pool[nextIdx], { fly: true, showArc: true });
+    },
+    [currentStation, filteredStations, stations, tuneToStation]
+  );
+
+  const handleTryNearby = useCallback(() => {
+    if (!currentStation) return;
+    const pool = filteredStations.length > 5 ? filteredStations : stations;
+    const nearby =
+      findNearestStation(currentStation, pool, failedIdsRef.current) ||
+      findNearestStation(currentStation, stations, failedIdsRef.current);
+    if (nearby) {
+      tuneToStation(nearby, { fly: true, showArc: true });
+    }
+  }, [currentStation, filteredStations, stations, tuneToStation]);
+
+  const handleCloseOverlays = useCallback(() => {
+    setSearchOpen(false);
+    setActiveDrawer(null);
+    setMobilePreview(null);
+  }, []);
+
+  useKeyboardNav({
+    onTogglePlay: togglePlayPause,
+    onOpenSearch: () => {
+      setActiveDrawer(null);
+      setSearchOpen(true);
+    },
+    onCloseOverlays: handleCloseOverlays,
+    onRandom: handleRandom,
+    onPrev: () => handleStep(-1),
+    onNext: () => handleStep(1),
+    onToggleMute: toggleMute
+  });
+
+  return (
+    <>
+      <div
+        ref={containerRef}
+        className={`wr-map ${isThemeSwitching ? 'is-switching' : ''}`}
+        aria-label="Interactive world radio station map"
+      />
+
+      <StationTooltip hoverInfo={hoverInfo} />
+
+      <div className="wr-overlay">
+        <TopBar
+          stationCount={stations.length}
+          darkMode={darkMode}
+          activeDrawer={activeDrawer}
+          onOpenSearch={() => {
+            setActiveDrawer(null);
+            setSearchOpen(true);
+          }}
+          onRandom={handleRandom}
+          onToggleTheme={() => setDarkMode((prev) => !prev)}
+          onToggleAbout={() =>
+            setActiveDrawer((prev) => (prev === 'about' ? null : 'about'))
+          }
+        />
+
+        {!mobilePreview && (
+          <div className="wr-bottom-cluster">
+            <GenreRibbon
+              selectedGenre={selectedGenre}
+              onSelectGenre={setSelectedGenre}
+              genreCounts={genreCounts}
+            />
+
+            <TunerDock
+              station={currentStation}
+              status={status}
+              errorReason={errorReason}
+              volume={volume}
+              isMuted={isMuted}
+              onTogglePlay={togglePlayPause}
+              onPrev={() => handleStep(-1)}
+              onNext={() => handleStep(1)}
+              onRandom={handleRandom}
+              onVolumeChange={setAudioVolume}
+              onToggleMute={toggleMute}
+              onRetry={() => tuneToStation(currentStation, { fly: false, showArc: false })}
+              onTryNearby={handleTryNearby}
+            />
+          </div>
+        )}
+      </div>
+
+      {(isLoadingStations || stationsError) && (
+        <div className="wr-status-banner wr-glass" role="status">
+          <span>{stationsError || 'Scanning live signals worldwide…'}</span>
+          {stationsError && (
+            <button type="button" onClick={fetchStations}>
+              Retry
+            </button>
+          )}
+        </div>
+      )}
+
+      <MobileStationSheet
+        station={mobilePreview}
+        onPlay={(station) => tuneToStation(station, { fly: false, showArc: true })}
+        onClose={() => setMobilePreview(null)}
+      />
+
+      {searchOpen && (
+        <SearchPalette
+          stations={stations}
+          genreCounts={genreCounts}
+          onClose={() => setSearchOpen(false)}
+          onSelectStation={(station) => tuneToStation(station, { fly: true, showArc: true })}
+          onSelectGenre={(genreId) => setSelectedGenre(genreId)}
+          onSelectCountry={(countryStations) => {
+            const map = mapRef.current;
+            if (!map || !countryStations.length) return;
+            const bounds = new maplibregl.LngLatBounds();
+            for (const s of countryStations) {
+              bounds.extend(s.coordinates);
             }
-        });
+            map.fitBounds(bounds, { padding: 80, maxZoom: 6, duration: 900 });
+          }}
+        />
+      )}
 
-        map.addLayer({
-            id: 'station-points',
-            type: 'circle',
-            source: 'stations',
-            paint: {
-                'circle-radius': [
-                    'case',
-                    ['boolean', ['feature-state', 'selected'], false],
-                    6.4,
-                    3.2
-                ],
-                'circle-color': [
-                    'case',
-                    ['boolean', ['feature-state', 'selected'], false],
-                    '#db3c3c',
-                    darkMode ? 'rgb(210,210,210)' : 'rgb(80,80,80)'
-                ],
-                'circle-stroke-width': [
-                    'case',
-                    ['boolean', ['feature-state', 'selected'], false],
-                    0,
-                    1
-                ],
-                'circle-stroke-color': darkMode ? '#000000' : '#ffffff'
-            }
-        });
-
-        if (selectedRef.current !== null) {
-            map.setFeatureState(
-                { source: 'stations', id: selectedRef.current },
-                { selected: true }
-            );
-        }
-
-        applyGenreFilter(map, selectedGenreRef.current);
-    }, [stationsData, darkMode]);
-
-    useEffect(() => {
-        addStationsRef.current = addStations;
-    }, [addStations]);
-
-    // Effect 2 — whenever station data arrives (or is refetched via retry),
-    // add it to the map. Waits for the style to be ready if it isn't yet
-    // (e.g. very first load, before the map's initial style has finished loading).
-    // Does NOT depend on darkMode — theme changes are handled entirely by Effect 3.
-    useEffect(() => {
-        if (!mapRef.current || !stationsData?.data?.features?.length) return;
-        const map = mapRef.current;
-
-        let cancelled = false;
-        let pollId = null;
-        const start = performance.now();
-
-        const waitForStyleReady = () => {
-            if (cancelled) return;
-
-            if (map.isStyleLoaded()) {
-                addStationsRef.current();
-                return;
-            }
-
-            if (performance.now() - start > 10000) {
-                console.error('Style failed to load — giving up adding stations');
-                return;
-            }
-
-            pollId = requestAnimationFrame(waitForStyleReady);
-        };
-
-        waitForStyleReady();
-
-        return () => {
-            cancelled = true;
-            if (pollId) cancelAnimationFrame(pollId);
-        };
-    }, [stationsData]);
-
-    // Effect 3 — whenever theme changes, swap the style, then wait for the new
-    // style to actually finish loading before re-adding the stations layer.
-    // Polling instead of relying on a specific event ('style.load'/'styledata')
-    // because in testing neither fired reliably at the moment isStyleLoaded()
-    // actually became true — polling just keeps checking until it's true.
-    useEffect(() => {
-        if (!mapRef.current) return;
-
-        // Skip on mount: the map is already created with the style matching the
-        // initial darkMode value, so there's nothing to reload yet.
-        if (isFirstThemeEffect.current) {
-            isFirstThemeEffect.current = false;
-            return;
-        }
-
-        const map = mapRef.current;
-        const newStyle = darkMode
-            ? 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json'
-            : 'https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json';
-
-        map.setStyle(newStyle, { diff: false });
-
-        let cancelled = false;
-        let pollId = null;
-        const start = performance.now();
-
-        const waitForStyleReady = () => {
-            if (cancelled) return;
-
-            if (map.isStyleLoaded()) {
-                addStationsRef.current();
-                return;
-            }
-
-            if (performance.now() - start > 10000) {
-                console.error('Style failed to load — giving up adding stations');
-                return;
-            }
-
-            pollId = requestAnimationFrame(waitForStyleReady);
-        };
-
-        waitForStyleReady();
-
-        return () => {
-            cancelled = true;
-            if (pollId) cancelAnimationFrame(pollId);
-        };
-    }, [darkMode]);
-
-    useEffect(() => {
-        if (!mapRef.current) return;
-        applyGenreFilter(mapRef.current, selectedGenre);
-    }, [selectedGenre]);
-
-    return (
-        <>
-            <div ref={containerRef} style={{ position: 'absolute', width: '100vw', height: '100vh' }}> </div>
-            {(isLoadingStations || stationsError) && (
-                <div className="map-status z" role="status">
-                    <div>{stationsError || 'Loading stations...'}</div>
-                    {stationsError && (
-                        <button type="button" onClick={getStationsData}>
-                            Retry
-                        </button>
-                    )}
-                </div>
-            )}
-            <CustomAudioPlayer toggleTheme={toggleTheme} darkMode={darkMode} map={mapInstance} selectedGenre={selectedGenre}
-                setSelectedGenre={setSelectedGenre} />
-        </>
-    );
+      <AboutPopover
+        isOpen={activeDrawer === 'about'}
+        onClose={() => setActiveDrawer(null)}
+      />
+    </>
+  );
 }
