@@ -15,7 +15,7 @@ app.set('trust proxy', 1);
 
 app.use(helmet());
 app.use(compression());
-app.use(cors({ origin: process.env.FRONTEND_URL }));
+app.use(cors());
 
 const stationsLimiter = rateLimit({
     windowMs: 60 * 1000, // 1 minute
